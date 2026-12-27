@@ -25,19 +25,11 @@ pub const STAGE_TPL: u8 = 0x10;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DATA_TIMEOUT: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const ERASE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const BULK_CHUNK: usize = 16 * 1024;
 const READ_LEN: usize = 512;
 
 const BURNSTEPS: [u32; 3] = [0xC004_1030, 0xC004_1031, 0xC004_1032];
-
-/// Is an Amlogic device in USB burning mode on the bus right now?
-pub fn device_present() -> bool {
-    rusb::devices()
-        .map(|list| {
-            list.iter().any(|d| d.device_descriptor().is_ok_and(|dd| dd.vendor_id() == VID && dd.product_id() == PID))
-        })
-        .unwrap_or(false)
-}
 
 #[derive(Debug, Clone)]
 pub struct Identify {
@@ -164,13 +156,46 @@ impl Adnl {
         Ok(Identify { protocol: r[4], minor: r[5], stage: r[7], raw: r })
     }
 
-    /// Enter partition-burning state without erasing anything (`disk_initial 0`).
-    pub fn prepare(&self) -> Result<()> {
+    /// Enter partition-burning state. `erase` is the `disk_initial` code:
+    /// 0 keeps everything, 1 erases everything except the key area.
+    pub fn prepare(&self, erase: u8, tick: impl FnMut(Duration)) -> Result<()> {
         self.cmd(format!("oem setvar burnsteps {:#x}", BURNSTEPS[0]).as_bytes())?;
         self.cmd(format!("oem setvar burnsteps {:#x}", BURNSTEPS[1]).as_bytes())?;
-        self.cmd(b"oem disk_initial 0")?;
+        self.cmd_slow(format!("oem disk_initial {erase}").as_bytes(), ERASE_TIMEOUT, tick).context("preparing storage")?;
         self.cmd(format!("oem setvar burnsteps {:#x}", BURNSTEPS[2]).as_bytes())?;
         Ok(())
+    }
+
+    /// Reset U-Boot's environment to the defaults of the boot loader just written.
+    pub fn save_setting(&self) -> Result<()> {
+        self.cmd(b"oem save_setting").map(|_| ())
+    }
+
+    /// Send a command that may run for a long time; the box answers INFO while busy.
+    fn cmd_slow(&self, c: &[u8], timeout: Duration, mut tick: impl FnMut(Duration)) -> Result<()> {
+        self.write(c, IO_TIMEOUT)?;
+        let start = Instant::now();
+        loop {
+            if start.elapsed() > timeout {
+                bail!("device did not finish {:?} in time", String::from_utf8_lossy(c));
+            }
+            let r = match self.read(Duration::from_secs(30)) {
+                Ok(r) => r,
+                Err(e) if e.downcast_ref::<rusb::Error>() == Some(&rusb::Error::Timeout) => {
+                    tick(start.elapsed());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match &r[..4] {
+                b"OKAY" => return Ok(()),
+                b"INFO" => {
+                    tick(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                _ => bail!("{} FAILED: {}", String::from_utf8_lossy(c), reply_text(&r)),
+            }
+        }
     }
 
     pub fn burn(&self, item: &Item, reader: &mut ItemReader, mut progress: impl FnMut(u64, u64)) -> Result<()> {
@@ -202,30 +227,8 @@ impl Adnl {
     }
 
     /// Ask the device to SHA-1 what it wrote. `tick` is called while it is busy.
-    pub fn verify_sha1(&self, sha1: &str, mut tick: impl FnMut(Duration)) -> Result<()> {
-        self.write(format!("oem verify sha1sum {sha1}").as_bytes(), IO_TIMEOUT)?;
-        let start = Instant::now();
-        loop {
-            if start.elapsed() > VERIFY_TIMEOUT {
-                bail!("device did not finish verification in time");
-            }
-            let r = match self.read(Duration::from_secs(30)) {
-                Ok(r) => r,
-                Err(e) if e.downcast_ref::<rusb::Error>() == Some(&rusb::Error::Timeout) => {
-                    tick(start.elapsed());
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            match &r[..4] {
-                b"OKAY" => return Ok(()),
-                b"INFO" => {
-                    tick(start.elapsed());
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-                _ => bail!("verification FAILED: {}", reply_text(&r)),
-            }
-        }
+    pub fn verify_sha1(&self, sha1: &str, tick: impl FnMut(Duration)) -> Result<()> {
+        self.cmd_slow(format!("oem verify sha1sum {sha1}").as_bytes(), VERIFY_TIMEOUT, tick).context("verification")
     }
 
     pub fn reboot(&self) -> Result<()> {

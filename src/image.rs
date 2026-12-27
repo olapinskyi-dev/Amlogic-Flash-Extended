@@ -17,9 +17,27 @@ pub const IMAGE_MAGIC: u32 = 0x27B5_1956;
 pub const SPARSE_MAGIC: [u8; 4] = [0x3A, 0xFF, 0x26, 0xED];
 const FILE_TYPE_SPARSE: u32 = 0xFE;
 
-/// Partitions this tool refuses to write: they need the full ROM/BL2 burn flow
+/// Partitions the ADNL flow refuses to write: they need the full ROM/BL2 burn flow
 /// and a mistake there can hard-brick the box.
 pub const PROTECTED_PARTITIONS: &[&str] = &["bootloader", "_aml_dtb"];
+
+/// USB burning protocol an image is packaged for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// Android 11+ chips (SC2, S4, T7…): box on 1b8e:c004, image carries `aml/usb_flow`.
+    Adnl,
+    /// Older chips (GXBB, GXL, GXM, AXG): box on 1b8e:c003, image carries only `conf/platform`.
+    Optimus,
+}
+
+impl Protocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Adnl => "ADNL",
+            Protocol::Optimus => "Optimus",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -124,6 +142,19 @@ impl AmlImage {
 
     pub fn partition(&self, name: &str) -> Option<&Item> {
         self.find("PARTITION", name)
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        if self.find("aml", "usb_flow").is_none() && self.find("conf", "platform").is_some() { Protocol::Optimus } else { Protocol::Adnl }
+    }
+
+    /// Text of the `conf/platform` item, if the image has one.
+    pub fn platform_conf(&self) -> Result<Option<String>> {
+        let Some(item) = self.find("conf", "platform") else { return Ok(None) };
+        if item.size > 64 * 1024 {
+            bail!("platform config item is unexpectedly large");
+        }
+        Ok(Some(String::from_utf8_lossy(&self.reader(item)?.read_all()?).trim_matches(char::from(0)).to_string()))
     }
 
     /// Expected SHA-1 (lowercase hex) for a partition, taken from its VERIFY item.

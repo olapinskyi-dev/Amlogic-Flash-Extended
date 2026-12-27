@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub enum Kind {
     /// 1b8e:c004 — U-Boot / ROM in ADNL burning mode. Ready to flash.
     Adnl,
-    /// 1b8e:c003 — older "Optimus/WorldCup" burning protocol (pre-SC2 SoCs). Not supported.
+    /// 1b8e:c003 — older "Optimus" burning protocol (GXBB / GXL / GXM / AXG: S905, S905X, S905W, S912…).
     Optimus,
     /// Android fastboot interface (U-Boot fastboot or fastbootd).
     Fastboot,
@@ -22,7 +22,7 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Kind::Adnl => "Burning mode — ready to flash",
-            Kind::Optimus => "Amlogic burning mode (old protocol)",
+            Kind::Optimus => "Burning mode (Optimus) — ready to flash",
             Kind::Fastboot => "Fastboot mode",
             Kind::Adb => "Android (adb)",
             Kind::Other => "USB device",
@@ -31,7 +31,7 @@ impl Kind {
     pub fn hint(self) -> &'static str {
         match self {
             Kind::Adnl => "The box is waiting for this app. Press Flash or Probe.",
-            Kind::Optimus => "This SoC uses the older Optimus protocol, which this app does not speak yet. Use Amlogic USB Burning Tool.",
+            Kind::Optimus => "Older chip (S905 / S905X / S905W / S912 era). It must be caught the moment it appears: unplug it, press Probe or Flash, then plug in the USB cable.",
             Kind::Fastboot => "Fastboot cannot write 'super' on these boxes. Unplug and re-plug the box's power to enter burning mode.",
             Kind::Adb => "Android is running. Use \"Reboot to burning mode\" (adb reboot update) or power-cycle the box.",
             Kind::Other => "Not an Amlogic flashing interface.",

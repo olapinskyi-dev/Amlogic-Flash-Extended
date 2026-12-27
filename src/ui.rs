@@ -1,6 +1,6 @@
 //! Desktop UI (egui): landscape layout with firmware, device, flash and log panels.
 
-use crate::image::{AmlImage, human};
+use crate::image::{AmlImage, Protocol, human};
 use crate::job::{self, Event, FlashOptions, Level};
 use crate::settings::{Settings, ThemeChoice};
 use crate::theme::{self, Palette, card, chip, tint};
@@ -70,6 +70,8 @@ pub struct App {
     log: Vec<LogLine>,
     autoscroll: bool,
     confirm: bool,
+    /// ADNL full burn (erase + every partition). Never persisted: it is chosen per burn.
+    full_burn: bool,
 }
 
 fn now() -> String {
@@ -114,7 +116,7 @@ impl App {
                     let cur = usb::scan(show_all.load(Ordering::Relaxed));
                     if cur != prev {
                         for d in cur.iter().filter(|d| !prev.iter().any(|p| p.key() == d.key() && p.kind == d.kind)) {
-                            let _ = tx.send((if d.kind == Kind::Adnl { Level::Ok } else { Level::Info }, format!("USB connected: {}", d.describe())));
+                            let _ = tx.send((if matches!(d.kind, Kind::Adnl | Kind::Optimus) { Level::Ok } else { Level::Info }, format!("USB connected: {}", d.describe())));
                         }
                         for d in prev.iter().filter(|p| !cur.iter().any(|d| d.key() == p.key() && p.kind == d.kind)) {
                             let _ = tx.send((Level::Info, format!("USB disconnected: {} [{}]", d.kind.title(), d.id())));
@@ -156,6 +158,7 @@ impl App {
             log: vec![],
             autoscroll: true,
             confirm: false,
+            full_burn: false,
         };
         app.push_log(Level::Info, format!("Amlogic Flasher {VERSION} · {}", usb::libusb_version()));
         if let Some(p) = initial {
@@ -175,17 +178,53 @@ impl App {
         self.task != Task::Idle
     }
 
+    fn is_optimus(&self) -> bool {
+        self.image.as_ref().is_some_and(|i| i.protocol() == Protocol::Optimus)
+    }
+
+    /// The whole image is written: Optimus images always, ADNL images in full-burn mode.
+    fn whole(&self) -> bool {
+        self.is_optimus() || (self.full_burn && self.image.is_some())
+    }
+
+    /// Whether the burn erases user data.
+    fn erases(&self) -> bool {
+        if self.is_optimus() { self.settings.wipe_data } else { self.full_burn }
+    }
+
+    fn set_full_burn(&mut self, on: bool) {
+        self.full_burn = on;
+        if let Some(img) = &self.image {
+            self.selected = if on {
+                img.partitions().map(|p| p.sub_type.clone()).collect()
+            } else {
+                img.partitions().filter(|p| DEFAULT_PARTS.contains(&p.sub_type.as_str())).map(|p| p.sub_type.clone()).collect()
+            };
+        }
+    }
+
     fn load_image(&mut self, path: PathBuf) {
         match AmlImage::open(&path) {
             Ok(img) => {
-                self.selected = img.partitions().filter(|p| DEFAULT_PARTS.contains(&p.sub_type.as_str())).map(|p| p.sub_type.clone()).collect();
+                self.full_burn = false;
+                self.selected = match img.protocol() {
+                    // Optimus images are burned whole.
+                    Protocol::Optimus => img.partitions().map(|p| p.sub_type.clone()).collect(),
+                    Protocol::Adnl => img.partitions().filter(|p| DEFAULT_PARTS.contains(&p.sub_type.as_str())).map(|p| p.sub_type.clone()).collect(),
+                };
                 self.sha_short = img
                     .partitions()
                     .filter_map(|p| img.expected_sha1(&p.sub_type).ok().flatten().map(|s| (p.sub_type.clone(), s[..12].to_string())))
                     .collect();
                 self.checks.clear();
                 self.crc = Check::Unknown;
-                self.push_log(Level::Info, format!("Opened {} (v{}, {} items, {})", path.display(), img.version, img.items.len(), human(img.file_size)));
+                self.push_log(Level::Info, format!("Opened {} (v{}, {} items, {}, {} protocol)", path.display(), img.version, img.items.len(), human(img.file_size), img.protocol().label()));
+                if img.protocol() == Protocol::Optimus {
+                    match job::plan_optimus(&img) {
+                        Ok(_) => self.push_log(Level::Info, "Older-chip (Optimus) image: it is burned whole, like USB Burning Tool"),
+                        Err(e) => self.push_log(Level::Error, format!("This image cannot be burned: {e:#}")),
+                    }
+                }
                 self.settings.push_recent(&path.to_string_lossy());
                 self.image = Some(Arc::new(img));
                 self.image_error = None;
@@ -247,6 +286,8 @@ impl App {
             reboot: self.settings.reboot,
             wait_for_device: Duration::from_secs(self.settings.wait_minutes as u64 * 60),
             probe_only: task == Task::Probe,
+            wipe: self.settings.wipe_data,
+            full: self.full_burn && !self.is_optimus(),
         };
         self.push_log(Level::Info, match task {
             Task::Verify => "Verifying image…".to_string(),
@@ -506,6 +547,10 @@ impl App {
         // chips
         ui.horizontal_wrapped(|ui| {
             chip(ui, format!("Image v{}", img.version), p.muted, p.card_alt);
+            match img.protocol() {
+                Protocol::Adnl => chip(ui, "ADNL · Android 11+ chips", p.muted, p.card_alt),
+                Protocol::Optimus => chip(ui, "Optimus · S905 / S905X / S905W / S912", p.accent, p.accent_soft),
+            }
             chip(ui, format!("{} items", img.items.len()), p.muted, p.card_alt);
             chip(ui, format!("{} partitions", img.partitions().count()), p.muted, p.card_alt);
             chip(ui, human(img.file_size), p.muted, p.card_alt);
@@ -520,9 +565,18 @@ impl App {
 
         // quick select + summary
         let busy = self.busy();
+        let whole = self.whole();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Select").color(p.muted));
+            if whole {
+                let what = if img.protocol() == Protocol::Optimus { "Burned whole, like USB Burning Tool" } else { "Full burn: every partition, boot loader included" };
+                ui.label(RichText::new(format!("{} {what}", ic::STACK)).color(p.muted));
+            } else {
+                ui.label(RichText::new("Select").color(p.muted));
+            }
             ui.add_enabled_ui(!busy, |ui| {
+                if whole {
+                    return;
+                }
                 if ui.small_button("super only").clicked() {
                     self.selected = img.partition("super").map(|i| i.sub_type.clone()).into_iter().collect();
                 }
@@ -555,9 +609,12 @@ impl App {
                     ui.end_row();
                     for item in img.partitions() {
                         let name = item.sub_type.clone();
-                        let mut on = self.selected.contains(&name);
-                        let resp = ui.add_enabled(!busy && !item.is_protected(), egui::Checkbox::without_text(&mut on));
-                        if item.is_protected() {
+                        let mut on = whole || self.selected.contains(&name);
+                        let locked = !whole && item.is_protected();
+                        let resp = ui.add_enabled(!busy && !whole && !locked, egui::Checkbox::without_text(&mut on));
+                        if whole {
+                            resp.on_disabled_hover_text("The whole image is written.");
+                        } else if locked {
                             resp.on_disabled_hover_text("Boot loader partitions are never written by this app (needs a full ROM-stage burn).");
                         } else if resp.changed() {
                             if on {
@@ -566,7 +623,7 @@ impl App {
                                 self.selected.remove(&name);
                             }
                         }
-                        if item.is_protected() {
+                        if locked {
                             ui.label(RichText::new(format!("{} {name}", ic::LOCK)).color(p.muted));
                         } else if on {
                             ui.label(RichText::new(&name).strong());
@@ -612,16 +669,14 @@ impl App {
                 let (color, icon, title, hint) = match &best {
                     Some(d) => {
                         let c = match d.kind {
-                            Kind::Adnl => p.ok,
+                            Kind::Adnl | Kind::Optimus => p.ok,
                             Kind::Fastboot | Kind::Adb => p.accent,
-                            Kind::Optimus => p.warn,
                             Kind::Other => p.muted,
                         };
                         let i = match d.kind {
-                            Kind::Adnl => ic::LIGHTNING,
+                            Kind::Adnl | Kind::Optimus => ic::LIGHTNING,
                             Kind::Fastboot => ic::TERMINAL_WINDOW,
                             Kind::Adb => ic::TELEVISION,
-                            Kind::Optimus => ic::WARNING,
                             Kind::Other => ic::PLUG,
                         };
                         (c, i, d.kind.title().to_string(), d.kind.hint().to_string())
@@ -633,7 +688,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
                         ui.painter().circle_filled(rect.center(), 22.0, tint(color, 40));
-                        let pulse = if best.as_ref().is_some_and(|d| d.kind == Kind::Adnl) { 1.0 } else { 0.0 };
+                        let pulse = if best.as_ref().is_some_and(|d| matches!(d.kind, Kind::Adnl | Kind::Optimus)) { 1.0 } else { 0.0 };
                         if pulse > 0.0 {
                             let t = ui.input(|i| i.time) as f32;
                             let r = 16.0 + 6.0 * (t * 3.0).sin().abs();
@@ -722,6 +777,10 @@ impl App {
     fn flash(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let busy = self.busy();
         let mut start_flash = false;
+        let whole = self.whole();
+        let optimus = self.is_optimus();
+        let adnl_image = self.image.is_some() && !optimus;
+        let mut full = self.full_burn;
         card(ui, p, ic::LIGHTNING, "Flash", |_| {}, |ui| {
             let w = ui.available_width();
             if busy {
@@ -734,7 +793,15 @@ impl App {
             } else {
                 let n = self.selected.len();
                 let ready = self.image.is_some() && n > 0;
-                let label = if self.image.is_none() { "Open an image first".to_string() } else if n == 0 { "Select a partition".to_string() } else { format!("{}  Flash {n} partition{}", ic::LIGHTNING, if n == 1 { "" } else { "s" }) };
+                let label = if self.image.is_none() {
+                    "Open an image first".to_string()
+                } else if n == 0 {
+                    "Select a partition".to_string()
+                } else if whole {
+                    format!("{}  Burn whole image ({n} partitions)", ic::LIGHTNING)
+                } else {
+                    format!("{}  Flash {n} partition{}", ic::LIGHTNING, if n == 1 { "" } else { "s" })
+                };
                 let b = egui::Button::new(RichText::new(label).size(16.0).strong().color(if ready { p.on_accent } else { p.muted }))
                     .fill(if ready { p.accent } else { p.card_alt })
                     .min_size(Vec2::new(w, 46.0))
@@ -797,6 +864,13 @@ impl App {
             ui.add_enabled_ui(!busy, |ui| {
                 ui.checkbox(&mut self.settings.precheck, "Verify image on this Mac first (CRC + SHA-1)");
                 ui.checkbox(&mut self.settings.reboot, "Reboot the box when done");
+                if optimus {
+                    ui.checkbox(&mut self.settings.wipe_data, "Erase user data (needed when changing Android version)");
+                }
+                if adnl_image {
+                    ui.checkbox(&mut full, "Full burn: erase the box and write every partition")
+                        .on_hover_text("Like USB Burning Tool: erases everything except the keys, writes all partitions including the boot loader, and resets the boot loader settings. Use it when the box no longer boots, for example after an Android update switched it to the other slot.");
+                }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.settings.notify, format!("{} Notify", ic::BELL));
                     ui.checkbox(&mut self.settings.sound, format!("{} Sound", ic::SPEAKER_HIGH));
@@ -806,8 +880,18 @@ impl App {
                     ui.add(egui::Slider::new(&mut self.settings.wait_minutes, 1..=30).suffix(" min"));
                 });
             });
-            ui.add(egui::Label::new(RichText::new(format!("{} Nothing is erased — only the selected partitions are written, then verified by the box.", ic::INFO)).size(12.0).color(p.muted)).wrap());
+            let note = if optimus {
+                "The box's boot loader and every partition are replaced, then verified by the box. If the burn stops midway, the box starts in USB burning mode and can be flashed again."
+            } else if whole {
+                "The box is erased, apps and data included. Every partition and the boot loader are written, then verified by the box."
+            } else {
+                "Nothing is erased — only the selected partitions are written, then verified by the box."
+            };
+            ui.add(egui::Label::new(RichText::new(format!("{} {note}", ic::INFO)).size(12.0).color(p.muted)).wrap());
         });
+        if full != self.full_burn {
+            self.set_full_burn(full);
+        }
         if start_flash {
             self.confirm = true;
         }
@@ -870,7 +954,7 @@ impl App {
         ui.horizontal(|ui| {
             let devs = self.usb_devs.lock().unwrap();
             let (c, t) = match devs.first() {
-                Some(d) if d.kind == Kind::Adnl => (p.ok, "Box in burning mode".to_string()),
+                Some(d) if matches!(d.kind, Kind::Adnl | Kind::Optimus) => (p.ok, "Box in burning mode".to_string()),
                 Some(d) => (p.accent, d.kind.title().to_string()),
                 None => (p.muted, "No box".to_string()),
             };
@@ -911,12 +995,37 @@ impl App {
             .fixed_size([420.0, 0.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                let whole = self.whole();
+                let optimus = self.is_optimus();
+                let erases = self.erases();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(ic::WARNING).size(26.0).color(p.warn));
-                    ui.label(RichText::new("Overwrite partitions on the box?").size(17.0).strong());
+                    ui.label(RichText::new(if whole { "Burn the whole image to the box?" } else { "Overwrite partitions on the box?" }).size(17.0).strong());
                 });
                 ui.add_space(6.0);
-                if let Some(img) = &self.image {
+                if let (true, Some(img)) = (whole, &self.image) {
+                    let total: u64 = img.partitions().map(|i| i.size).sum();
+                    ui.label(RichText::new(format!("{} partitions · {} from {}", img.partitions().count(), human(total), img.path.file_name().unwrap_or_default().to_string_lossy())).strong());
+                    ui.add(egui::Label::new(RichText::new(img.partitions().map(|i| i.sub_type.as_str()).collect::<Vec<_>>().join(", ")).size(12.0).color(p.muted)).wrap());
+                    ui.add_space(8.0);
+                    let mut points = vec![(ic::CPU, "The box's boot loader is replaced with the one in this image.".to_string())];
+                    if erases {
+                        points.push((ic::TRASH, "All apps and user data on the box are erased.".to_string()));
+                    } else {
+                        points.push((ic::INFO, "User data is kept. Changing Android version usually needs it erased.".to_string()));
+                    }
+                    if optimus {
+                        points.push((ic::ARROW_COUNTER_CLOCKWISE, "If the burn stops midway, the box starts in USB burning mode and can be flashed again.".to_string()));
+                    } else {
+                        points.push((ic::ARROW_COUNTER_CLOCKWISE, "If the burn stops while the boot loader is written, the box may need USB Burning Tool to recover.".to_string()));
+                    }
+                    for (icon, text) in points {
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new(icon).color(p.accent));
+                            ui.add(egui::Label::new(RichText::new(text).size(12.5)).wrap());
+                        });
+                    }
+                } else if let Some(img) = &self.image {
                     for n in &self.selected {
                         let it = img.partition(n);
                         ui.horizontal(|ui| {
@@ -929,7 +1038,7 @@ impl App {
                     ui.label(RichText::new(format!("from {}", img.path.file_name().unwrap_or_default().to_string_lossy())).color(p.muted));
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("The image must be built for this exact box model. Keep the box powered and the cable connected until it finishes.").size(12.5));
+                ui.label(RichText::new("The image must be built for this exact box model (chip, RAM and board). Keep the box powered and the cable connected until it finishes.").size(12.5));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(RichText::new(format!("{} Flash now", ic::LIGHTNING)).strong().color(p.on_accent)).fill(p.accent).min_size(Vec2::new(130.0, 34.0));

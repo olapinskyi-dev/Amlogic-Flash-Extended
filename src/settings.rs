@@ -21,6 +21,8 @@ pub struct Settings {
     pub wait_minutes: u32,
     pub recent: Vec<String>,
     pub show_all_usb: bool,
+    /// Optimus burns: erase user data (`disk_initial 1`).
+    pub wipe_data: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             wait_minutes: 10,
             recent: vec![],
             show_all_usb: false,
+            wipe_data: true,
         }
     }
 }
